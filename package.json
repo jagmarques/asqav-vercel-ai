@@ -1,6 +1,6 @@
 {
   "name": "@asqav/vercel-ai",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Asqav guard for the Vercel AI SDK - sign and gate tool calls before they execute",
   "keywords": [
     "asqav",
