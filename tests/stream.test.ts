@@ -59,7 +59,7 @@ describe("streamed execution with the actual AI SDK dispatcher", () => {
     await expect(collect(executeTool({ tool: guarded, input: { n: 1 }, options: execOptions })))
       .rejects.toMatchObject({ name: "AsqavBlockedError" });
     expect(factory).not.toHaveBeenCalled();
-    expect(sign).toHaveBeenCalledTimes(kind === "preflight" ? 0 : 1);
+    expect(sign).toHaveBeenCalledTimes(1);
   });
 
   it("waits for signing to resolve before calling the stream factory", async () => {

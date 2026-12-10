@@ -121,15 +121,15 @@ Pass this mixed tool set directly to `generateText` or `streamText`. `wrapTools`
 - `agent`, required: a pre-built Asqav `Agent` from `@asqav/sdk`.
 - `toolName`: the name on the signed receipt. `wrapTools` defaults to each tool's key.
 - `block`, defaulting to `true`: block preflight and signing refusals. Set `false` to observe refusals and let the tool run; signing may produce no receipt. `failClosed` still controls outages in this mode.
-- `preflight`: a custom `(actionType, input) => { allowed, reason }` check. Defaults to `agent.preflight`, which checks revocation, suspension, and active policies. The SDK can return a refusal when those checks cannot complete; this follows `block`, regardless of `failClosed`. A thrown preflight exception falls through to signing.
-- `failClosed`, defaulting to `false`: block when signing fails because of a network error, timeout, rate limit, server error, or another failure without an explicit refusal. With the default, the tool can run without a receipt. Signing refusals follow `block` regardless of `failClosed`.
+- `preflight`: a custom `(actionType, input) => { allowed, reason }` check. Defaults to `agent.preflight`, which checks revocation, suspension, and active policies. The SDK can return a refusal when those checks cannot complete; this follows `block`, regardless of `failClosed`. A thrown preflight exception falls through to signing, unless `failClosed` is set, in which case it blocks.
+- `failClosed`, defaulting to `false`: block when preflight throws or signing fails because of a network error, timeout, rate limit, server error, or another failure without an explicit refusal. With the default, the tool can run without a receipt. Signing refusals follow `block` regardless of `failClosed`.
 - `onError`: sink for signing errors, including refusals. Defaults to `console.warn`. A callback that throws cannot replace an enforced `AsqavBlockedError`; when the guard allows execution, a callback exception still propagates.
 
 ## How blocking works
 
 When the guard blocks, it throws `AsqavBlockedError`. The Vercel AI SDK surfaces a thrown `execute` as a failed tool result, so the model can see the block. The guard honors SDK authentication errors, detector blocks, and HTTP 4xx signing errors except timeouts (408) and rate limits (429). This includes revoked or suspended agents, which the signing API rejects with HTTP 400.
 
-A preflight refusal blocks before signing, so this guard creates no receipt for that attempt. A signing refusal also does not guarantee a receipt. With `block: false`, a preflight deny requests a receipt with `policy_decision: "deny"` and `reason: "policy_blocked"`; that request can still fail.
+A preflight refusal requests a receipt with `policy_decision: "deny"` and `reason: "policy_blocked"` before the guard throws, so the attempt leaves a signed deny receipt when signing succeeds. A signing refusal also does not guarantee a receipt. When the server echoes a non-permit `policyDecision` on a permit receipt, the guard blocks unless `block: false`.
 
 ## License
 
