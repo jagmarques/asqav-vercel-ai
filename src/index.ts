@@ -95,9 +95,8 @@ export interface AsqavGuardOptions {
    */
   onError?: (err: unknown, ctx: { toolName: string }) => void;
   /**
-   * When true, a signing outage or other failure without an explicit refusal
-   * blocks the tool (fail-closed).
-   * Defaults to false; explicit refusals always follow `block`.
+   * When true, a preflight failure or a signing outage blocks the tool
+   * (fail-closed). Defaults to false; explicit refusals always follow `block`.
    */
   failClosed?: boolean;
 }
@@ -143,28 +142,33 @@ function validateTool(tool: AiTool): void {
 
 /**
  * Run the configured preflight. Defaults to `agent.preflight`, mapping its
- * `PreflightResult` onto a `GuardDecision`. A thrown exception falls through
- * to signing; refusals follow `block`, including incomplete SDK checks.
+ * `PreflightResult` onto a `GuardDecision`. Exceptions propagate so the
+ * caller can apply `failClosed`; when it is unset they fall through to
+ * signing, and refusals follow `block`, including incomplete SDK checks.
  */
 async function runPreflight(
   opts: AsqavGuardOptions,
   actionType: string,
   input: unknown,
 ): Promise<GuardDecision> {
-  try {
-    if (opts.preflight) {
-      return await opts.preflight(actionType, input);
-    }
-    const result = await opts.agent.preflight(actionType);
-    return {
-      allowed: result.cleared,
-      reason: result.cleared ? undefined : result.explanation,
-      reasons: result.reasons,
-    };
-  } catch {
-    // Signing remains authoritative when preflight is unavailable
-    return { allowed: true };
+  if (opts.preflight) {
+    return await opts.preflight(actionType, input);
   }
+  const result = await opts.agent.preflight(actionType);
+  return {
+    allowed: result.cleared,
+    reason: result.cleared ? undefined : result.explanation,
+    reasons: result.reasons,
+  };
+}
+
+/** True when the server echoed a non-permit decision on the receipt. */
+function receiptDenied(receipt: unknown): boolean {
+  if (!receipt || typeof receipt !== "object") return false;
+  const echoed = receipt as { policyDecision?: unknown; decision?: unknown };
+  if (echoed.policyDecision !== undefined && echoed.policyDecision !== "permit") return true;
+  if (echoed.decision !== undefined && echoed.decision !== "allow") return true;
+  return false;
 }
 
 /**
@@ -190,22 +194,51 @@ function prepareExecution(tool: AiTool, options: AsqavGuardOptions) {
 
   return async function guardedExecute(this: unknown, ...args: unknown[]): Promise<unknown> {
     const [input] = args;
-    // A preflight denial can block before any permit is signed
-    const pre = await runPreflight(options, actionType, input);
-    if (!pre.allowed) {
-      const reason = pre.reason ?? (pre.reasons && pre.reasons.join("; ")) ?? "preflight refused";
-      if (block) {
-        throw new AsqavBlockedError(toolName, reason);
+    const signDeny = async (): Promise<void> => {
+      try {
+        await options.agent.sign({
+          actionType,
+          toolName,
+          context: { tool_name: toolName, input },
+          policyDecision: "deny",
+          reason: "policy_blocked" as const,
+        });
+      } catch (err) {
+        try {
+          onError(err, { toolName });
+        } catch {
+          // The enforced block below still throws.
+        }
       }
+    };
+
+    let pre: GuardDecision | undefined;
+    let preflightFailed = false;
+    try {
+      pre = await runPreflight(options, actionType, input);
+    } catch {
+      preflightFailed = true;
+    }
+    if (preflightFailed && options.failClosed) {
+      await signDeny();
+      throw new AsqavBlockedError(toolName, "preflight unavailable (fail-closed)");
     }
 
+    const allowed = preflightFailed ? true : (pre?.allowed ?? true);
+    const denyReason = pre?.reason ?? (pre?.reasons && pre.reasons.join("; ")) ?? "preflight refused";
+    if (!allowed && block) {
+      await signDeny();
+      throw new AsqavBlockedError(toolName, denyReason);
+    }
+
+    let receipt: unknown;
     try {
-      await options.agent.sign({
+      receipt = await options.agent.sign({
         actionType,
         toolName,
         context: { tool_name: toolName, input },
-        policyDecision: pre.allowed ? "permit" : "deny",
-        ...(pre.allowed ? {} : { reason: "policy_blocked" as const }),
+        policyDecision: allowed ? "permit" : "deny",
+        ...(allowed ? {} : { reason: "policy_blocked" as const }),
       });
     } catch (err) {
       const refused = isSigningRefusal(err);
@@ -220,6 +253,10 @@ function prepareExecution(tool: AiTool, options: AsqavGuardOptions) {
           throw new AsqavBlockedError(toolName, "signing unavailable (fail-closed)");
         }
       }
+    }
+
+    if (allowed && block && receiptDenied(receipt)) {
+      throw new AsqavBlockedError(toolName, "signing returned a non-permit receipt (policy_blocked)");
     }
 
     return Reflect.apply(original, this, args);

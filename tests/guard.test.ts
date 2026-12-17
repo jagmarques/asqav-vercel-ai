@@ -201,6 +201,70 @@ describe("asqavGuard", () => {
     expect(result).toBe("done");
   });
 
+  it("fails closed when a custom preflight throws and failClosed is set", async () => {
+    const { agent, sign } = mockAgent();
+    const execute = vi.fn().mockResolvedValue("done");
+    const preflight = vi.fn().mockRejectedValue(new Error("preflight unavailable"));
+    const guarded = asqavGuard({ execute }, { agent, toolName: "lookup", preflight, failClosed: true });
+
+    await expect(guarded.execute!({}, {})).rejects.toMatchObject({
+      name: "AsqavBlockedError", reason: "preflight unavailable (fail-closed)",
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(sign).toHaveBeenCalledWith(expect.objectContaining({ policyDecision: "deny" }));
+  });
+
+  it("fails closed when the default preflight throws and failClosed is set", async () => {
+    const preflight = vi.fn().mockRejectedValue(new APIError("Network error", 0));
+    const { agent, sign } = mockAgent({ preflight });
+    const execute = vi.fn().mockResolvedValue("done");
+    const guarded = asqavGuard({ execute }, { agent, toolName: "lookup", failClosed: true, onError: vi.fn() });
+
+    await expect(guarded.execute!({}, {})).rejects.toMatchObject({
+      name: "AsqavBlockedError", reason: "preflight unavailable (fail-closed)",
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(sign).toHaveBeenCalledWith(expect.objectContaining({ policyDecision: "deny" }));
+  });
+
+  it("signs a deny receipt before throwing on a preflight refusal", async () => {
+    const { agent, sign } = mockAgent();
+    const execute = vi.fn().mockResolvedValue("done");
+    const guarded = asqavGuard({ execute }, {
+      agent, toolName: "wire_transfer",
+      preflight: () => ({ allowed: false, reasons: ["policy refused"] }),
+    });
+
+    await expect(guarded.execute!({ to: "acct" }, {})).rejects.toMatchObject({
+      name: "AsqavBlockedError", reason: "policy refused",
+    });
+    expect(sign).toHaveBeenCalledOnce();
+    expect(sign).toHaveBeenCalledWith(expect.objectContaining({ policyDecision: "deny", reason: "policy_blocked" }));
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("blocks when the signed receipt is not a permit", async () => {
+    for (const policyDecision of ["deny", "rate_limit", "none"]) {
+      const sign = vi.fn().mockResolvedValue({ signatureId: "sig_1", policyDecision });
+      const { agent } = mockAgent({ sign });
+      const execute = vi.fn().mockResolvedValue("done");
+      const guarded = asqavGuard({ execute }, { agent, toolName: "refund" });
+
+      await expect(guarded.execute!({}, {})).rejects.toBeInstanceOf(AsqavBlockedError);
+      expect(execute).not.toHaveBeenCalled();
+    }
+  });
+
+  it("observes a non-permit receipt when block is false", async () => {
+    const sign = vi.fn().mockResolvedValue({ signatureId: "sig_1", policyDecision: "deny" });
+    const { agent } = mockAgent({ sign });
+    const execute = vi.fn().mockResolvedValue("observed");
+    const guarded = asqavGuard({ execute }, { agent, block: false });
+
+    await expect(guarded.execute!({}, {})).resolves.toBe("observed");
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
   it("fails closed when failClosed is set and signing throws", async () => {
     const sign = vi.fn().mockRejectedValue(new Error("network down"));
     const { agent } = mockAgent({ sign });
